@@ -73,6 +73,14 @@ def tighten(c, d, models):
     w = wave.open(a16)
     x = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
     env = 20 * np.log10(np.sqrt(np.convolve(x ** 2, np.ones(320) / 320, "same")[::160]) + 1e-9)   # 10ms
+    floor = np.percentile(env, 10)
+
+    def decay(j, lim):
+        """字尾的尾音：沿著音量往下走，直到接近底噪；音量開始回升（下一個字）就停。中文字尾音衰減慢，用講話音量 -10dB 當字尾會吃掉「呢、哦、吧、元」"""
+        lim = min(lim, len(env) - 1)
+        while j < lim and env[j] > floor + 10 and env[j + 1] <= env[j] + 2:
+            j += 1
+        return j
     out = []
     for a, b in c["keep"]:
         st = rec.create_stream(); st.accept_waveform(16000, x[int(a * 16000):int(b * 16000)]); rec.decode_stream(st)
@@ -88,7 +96,7 @@ def tighten(c, d, models):
         j = int((toks[-1] + 0.15) * 100)                   # 結尾：最後一個字的音量終點（講完就切）
         while j < b * 100 and loud(j):
             j += 1
-        end = min(b, j / 100 + 0.06)
+        end = min(b, decay(j, int(b * 100)) / 100 + 0.05)
         cur = start
         for t0, t1 in zip(toks, toks[1:]):
             lo, hi = int((t0 + 0.12) * 100), int((t1 + 0.08) * 100)
@@ -103,6 +111,7 @@ def tighten(c, d, models):
             if best:
                 # 下一個字前多留 0.06 秒：m、n 鼻音起頭很小聲，剪太近會被吃掉（魔術 -> 武術）
                 c0, c1 = best[0] / 100 + 0.03, best[1] / 100 - 0.06
+                c0 = max(c0, decay(best[0], int(c1 * 100) - 8) / 100 + 0.03)
                 if c1 - c0 >= 0.08:
                     out.append((round(cur, 3), round(c0, 3))); cur = c1
         out.append((round(cur, 3), round(end, 3)))
@@ -180,24 +189,31 @@ def title_png(c, path):
     """頂部標題列：深色半透明長條，金萱 Heavy 斜體（水平錯切），白字＋黃字；字太多自動縮小。"""
     from PIL import Image, ImageDraw, ImageFont
     S, size = 2, 82
-    while True:
-        font = ImageFont.truetype(os.path.join(c["fonts_dir"], HEAVY_FILE), size * S)
-        if sum(font.getlength(t) for t, _ in c["title"]) <= (c["safe_w"] - LOGO_W - 50) * S or size <= 50:
-            break
-        size -= 2
     bh = 118 * S
+    lx = c["safe"]["left"] + 10 + LOGO_W + 30             # Logo 右緣（overlay 在 left+10）再留 30px
+    rx = W - c["safe"]["right"]
+
+    def draw(size):
+        font = ImageFont.truetype(os.path.join(c["fonts_dir"], HEAVY_FILE), size * S)
+        txt = Image.new("RGBA", (W * S, bh), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(txt)
+        x = (lx + rx) / 2 * S - sum(font.getlength(t) for t, _ in c["title"]) / 2
+        for t, col in c["title"]:
+            fill = (255, 255, 255, 255) if col == "white" else (242, 233, 42, 255)
+            dr.text((x + 5 * S, bh / 2 + 6 * S), t, font=font, fill=(0, 0, 0, 160), anchor="lm")
+            dr.text((x, bh / 2), t, font=font, fill=fill, anchor="lm")
+            x += font.getlength(t)
+        txt = txt.transform(txt.size, Image.AFFINE, (1, 0.18, -0.18 * bh / 2, 0, 1, 0), Image.BICUBIC)
+        box = txt.getchannel("A").point(lambda v: 255 if v > 40 else 0).getbbox()
+        # 量實際畫出來的範圍（斜體錯切、陰影會讓字比 getlength 寬），碰到 Logo 就縮小重畫
+        if box and box[2] - box[0] > (rx - lx) * S and size > 44:
+            return draw(size - 2)
+        if box:                                           # 實際範圍在 lx..rx 之間置中
+            dx = ((lx + rx) * S - box[0] - box[2]) / 2
+            txt = txt.transform(txt.size, Image.AFFINE, (1, 0, -dx, 0, 1, 0), Image.BICUBIC)
+        return txt
     im = Image.new("RGBA", (W * S, bh), (20, 22, 26, 170))
-    txt = Image.new("RGBA", (W * S, bh), (0, 0, 0, 0))
-    dr = ImageDraw.Draw(txt)
-    lx = c["safe"]["left"] + LOGO_W + 24                  # 左端留給 Logo
-    x = (lx + W - c["safe"]["right"]) / 2 * S - sum(font.getlength(t) for t, _ in c["title"]) / 2
-    for t, col in c["title"]:
-        fill = (255, 255, 255, 255) if col == "white" else (242, 233, 42, 255)
-        dr.text((x + 5 * S, bh / 2 + 6 * S), t, font=font, fill=(0, 0, 0, 160), anchor="lm")
-        dr.text((x, bh / 2), t, font=font, fill=fill, anchor="lm")
-        x += font.getlength(t)
-    txt = txt.transform(txt.size, Image.AFFINE, (1, 0.18, -0.18 * bh / 2, 0, 1, 0), Image.BICUBIC)
-    im.alpha_composite(txt)
+    im.alpha_composite(draw(size))
     im.resize((W, bh // S), Image.LANCZOS).save(path)
 
 
